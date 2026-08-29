@@ -105,6 +105,12 @@ jobs:
 
       - name: Commit manifests
         run: |
+          # Every fetch may have failed, leaving no artifacts and no directory.
+          # That is a red fetch job, not a broken collect job.
+          if [ -z "$(ls -A manifests 2>/dev/null)" ]; then
+            echo "no manifests produced — nothing to commit"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add manifests
