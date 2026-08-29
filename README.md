@@ -120,7 +120,16 @@ caught anything real.
 
 This decides no edits. It is evidence about whether the signal exists at all,
 and it is expected that some candidates are false positives — that is the
-finding, not a bug. Needs the extra: `pip install 'vedit[events]'`
+finding, not a bug.
+
+**Codecs matter here.** An mp4 can contain AV1, which OpenCV (and so
+PySceneDetect and the face pass) cannot decode — it silently yields zero frames
+and therefore zero shots. `fetch` pins `vcodec^=avc1` (H.264) ahead of any
+fallback, and `events` verifies a file actually decodes before analysing it,
+transcoding to H.264 when it doesn't. A video that returns zero shots despite
+having a real duration raises rather than returning an empty list: a run that
+never executed the heuristic must never be reported as "the heuristic found
+nothing". Needs the extra: `pip install 'vedit[events]'`
 (faster-whisper, PySceneDetect, MediaPipe). Those imports are lazy, so the base
 install and the offline test suite never touch them.
 

@@ -222,3 +222,168 @@ def test_heavy_entry_points_fail_with_an_actionable_message(monkeypatch, tmp_pat
         ev.transcribe(tmp_path / "x.mp4")
     with pytest.raises(ev.EventsError, match="pip install"):
         ev.detect_shots(tmp_path / "x.mp4")
+
+
+# --- decode gating (the AV1 failure) ----------------------------------------
+
+
+def test_format_selector_prefers_h264_before_any_fallback():
+    """Codec, not just container: an mp4 can hold AV1, which OpenCV can't read."""
+    from vedit.fetch import FORMAT_SELECTOR
+
+    branches = FORMAT_SELECTOR.split("/")
+    assert "vcodec^=avc1" in branches[0]
+    assert "vcodec^=avc1" in branches[1]
+    # The unconstrained branch must exist, and must be last.
+    assert "vcodec" not in branches[-1]
+    assert len(branches) == 3
+
+
+def test_decodable_file_is_returned_unchanged(monkeypatch, tmp_path):
+    src = tmp_path / "ok.mp4"
+    src.write_bytes(b"x")
+    monkeypatch.setattr(ev, "read_frame_count", lambda p, **k: 5)
+    monkeypatch.setattr("vedit.media.probe_video_codec", lambda p: "h264")
+
+    assert ev.ensure_decodable(src, tmp_path) == src
+
+
+def test_undecodable_file_is_transcoded_then_used(monkeypatch, tmp_path):
+    """An AV1-only video should still be analysable via the H.264 fallback."""
+    src = tmp_path / "av1.mp4"
+    src.write_bytes(b"x")
+    transcoded = []
+
+    def fake_transcode(s, d, crf=23):
+        transcoded.append(d)
+        d.write_bytes(b"h264")
+
+    # Fails on the original, succeeds on the transcode.
+    counts = iter([0, 5])
+    monkeypatch.setattr(ev, "read_frame_count", lambda p, **k: next(counts))
+    monkeypatch.setattr("vedit.media.probe_video_codec", lambda p: "av1")
+    monkeypatch.setattr("vedit.media.transcode", fake_transcode)
+
+    result = ev.ensure_decodable(src, tmp_path)
+    assert result != src
+    assert len(transcoded) == 1
+
+
+def test_undecodable_after_transcode_raises_naming_the_codec(monkeypatch, tmp_path):
+    src = tmp_path / "av1.mp4"
+    src.write_bytes(b"x")
+    monkeypatch.setattr(ev, "read_frame_count", lambda p, **k: 0)
+    monkeypatch.setattr("vedit.media.probe_video_codec", lambda p: "av1")
+    monkeypatch.setattr("vedit.media.transcode", lambda s, d, crf=23: d.write_bytes(b"x"))
+
+    with pytest.raises(ev.EventsError, match="cannot decode av1"):
+        ev.ensure_decodable(src, tmp_path)
+
+
+def test_zero_shots_on_a_real_video_raises_rather_than_returning_empty(monkeypatch, tmp_path):
+    """The exact AV1 bug: 0 shots was reported as 'no events' instead of a failure."""
+    src = tmp_path / "v.mp4"
+    src.write_bytes(b"x")
+    monkeypatch.setattr(ev, "ensure_decodable", lambda p, w: p)
+    monkeypatch.setattr(ev, "detect_shots", lambda p: [])
+    monkeypatch.setattr("vedit.media.probe_duration", lambda p: 600.0)
+    monkeypatch.setattr(ev, "probe_video_codec_safe", lambda p: "av1")
+
+    with pytest.raises(ev.EventsError, match="decode failure, not a result"):
+        ev.analyse_video(src, "vid00000001", "t", tmp_path)
+
+
+def test_too_few_shots_is_still_a_legitimate_empty_result(monkeypatch, tmp_path):
+    """One or two shots genuinely cannot contain a cutaway — not an error."""
+    src = tmp_path / "v.mp4"
+    src.write_bytes(b"x")
+    monkeypatch.setattr(ev, "ensure_decodable", lambda p, w: p)
+    monkeypatch.setattr(ev, "detect_shots", lambda p: [ev.Shot(0, 0, 10), ev.Shot(1, 10, 20)])
+
+    assert ev.analyse_video(src, "vid00000001", "t", tmp_path) == []
+
+
+def test_read_frame_count_stops_at_the_first_bad_frame(monkeypatch):
+    class FakeCapture:
+        def __init__(self, path): self.calls = 0
+        def read(self):
+            self.calls += 1
+            return (True, object()) if self.calls <= 2 else (False, None)
+        def release(self): pass
+
+    monkeypatch.setitem(
+        __import__("sys").modules, "cv2",
+        type("m", (), {"VideoCapture": FakeCapture}),
+    )
+    assert ev.read_frame_count("x.mp4", max_frames=5) == 2
+
+
+# --- run() must not report a decode failure as "no signal" ------------------
+
+
+class _FakeApi:
+    def __init__(self, files): self._files = files
+    def create_repo(self, *a, **k): pass
+    def list_repo_files(self, repo_id, repo_type=None): return self._files
+    def upload_file(self, **k): pass
+    def upload_folder(self, **k): pass
+
+
+def _install_fake_hf(monkeypatch, tmp_path, files):
+    import sys
+
+    def fake_download(repo, name, repo_type=None, token=None, local_dir=None):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"video")
+        return str(path)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", type("m", (), {
+        "HfApi": lambda token=None: _FakeApi(files),
+        "hf_hub_download": fake_download,
+    }))
+
+
+def test_all_videos_failing_is_reported_as_a_failure_not_no_signal(monkeypatch, tmp_path):
+    """The regression: 3 AV1 videos decoded to nothing and it printed 'caught nothing'."""
+    _install_fake_hf(monkeypatch, tmp_path, ["a.mp4", "b.mp4", "c.mp4"])
+
+    def boom(path, video_id, title, workdir):
+        raise ev.EventsError("cannot decode av1 — no frames read")
+
+    monkeypatch.setattr(ev, "analyse_video", boom)
+
+    with pytest.raises(ev.EventsError) as excinfo:
+        ev.run(hf_repo="x/y", out_repo="x/z", token="tok")
+
+    message = str(excinfo.value)
+    assert "NOT a 'no signal' result" in message
+    assert "the heuristic never ran" in message
+    assert "cannot decode av1" in message
+
+
+def test_partial_failure_is_flagged_rather_than_called_no_signal(monkeypatch, tmp_path):
+    _install_fake_hf(monkeypatch, tmp_path, ["a.mp4", "b.mp4"])
+
+    def half(path, video_id, title, workdir):
+        if video_id == "a":
+            raise ev.EventsError("cannot decode av1")
+        return []
+
+    monkeypatch.setattr(ev, "analyse_video", half)
+
+    with pytest.raises(ev.EventsError, match="were never examined"):
+        ev.run(hf_repo="x/y", out_repo="x/z", token="tok")
+
+
+def test_genuine_no_signal_says_so_explicitly(monkeypatch, tmp_path):
+    """When everything analysed cleanly and found nothing, that IS a result."""
+    _install_fake_hf(monkeypatch, tmp_path, ["a.mp4", "b.mp4"])
+    monkeypatch.setattr(ev, "analyse_video", lambda p, v, t, w: [])
+
+    with pytest.raises(ev.EventsError) as excinfo:
+        ev.run(hf_repo="x/y", out_repo="x/z", token="tok")
+
+    message = str(excinfo.value)
+    assert "ran on all 2 video(s)" in message
+    assert "result about the signal" in message

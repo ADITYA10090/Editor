@@ -26,9 +26,14 @@ from .videos import VideoListError, parse_videos_file
 
 log = logging.getLogger("vedit.fetch")
 
+# Pin the CODEC, not just the container. An mp4 can hold AV1, and OpenCV (so
+# PySceneDetect and the face pass) cannot decode AV1 on Kaggle — it reports zero
+# frames. avc1 is H.264. The unconstrained branch is last so a video with no
+# H.264 rendition still fetches; vedit.events transcodes those before analysis.
 FORMAT_SELECTOR = (
-    "bestvideo[height>=480][height<=720][ext=mp4]+bestaudio[ext=m4a]/"
-    "best[height>=480][ext=mp4]"
+    "bestvideo[height>=480][height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/"
+    "best[height>=480][vcodec^=avc1]/"
+    "bestvideo[height>=480][height<=720]+bestaudio"
 )
 
 

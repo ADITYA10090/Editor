@@ -84,6 +84,30 @@ def probe_format(path: Path) -> str:
         raise MediaError(f"could not read format from ffprobe output for {path}") from exc
 
 
+def probe_video_codec(path: Path) -> Optional[str]:
+    """Codec name of the first video stream (e.g. 'h264', 'av1'), or None."""
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name",
+        "-of", "json",
+        str(path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    except FileNotFoundError as exc:
+        raise MediaError("ffprobe not found — install ffmpeg (see README)") from exc
+    except subprocess.CalledProcessError as exc:
+        raise MediaError(f"ffprobe failed for {path}: {exc.stderr.strip()}") from exc
+
+    try:
+        streams = json.loads(proc.stdout).get("streams") or []
+    except json.JSONDecodeError:
+        return None
+    return streams[0].get("codec_name") if streams else None
+
+
 def _ebml_doctype(path: Path) -> Optional[str]:
     """WebM and MKV share a container; only the EBML DocType tells them apart."""
     with open(path, "rb") as fh:

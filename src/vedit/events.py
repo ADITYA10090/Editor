@@ -38,6 +38,7 @@ FACE_SAMPLE_FPS = 2
 EVENT_CAP = 80
 WHISPER_MODEL = "large-v3"
 WHISPER_COMPUTE = "int8"
+DECODE_PROBE_FRAMES = 5    # enough to tell "decodes" from "does not"
 
 
 class EventsError(RuntimeError):
@@ -313,6 +314,68 @@ def detect_faces(path: Path, times: Sequence[float]) -> List[Tuple[float, bool]]
     return samples
 
 
+def read_frame_count(path: Path, max_frames: int = DECODE_PROBE_FRAMES) -> int:
+    """How many frames OpenCV can actually read from the front of the file.
+
+    Deliberately OpenCV and not ffmpeg: PySceneDetect and the face pass both go
+    through cv2, and cv2's bundled decoder is the thing that fails on AV1. ffmpeg
+    on the same machine often decodes AV1 fine (libdav1d), so probing with it
+    would give a false pass and we would be right back to silent zero-shot runs.
+    """
+    try:
+        import cv2
+    except ImportError as exc:
+        raise EventsError(
+            "opencv is not installed — pip install 'vedit[events]'"
+        ) from exc
+
+    capture = cv2.VideoCapture(str(path))
+    read = 0
+    try:
+        for _ in range(max_frames):
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                break
+            read += 1
+    finally:
+        capture.release()
+    return read
+
+
+def ensure_decodable(path: Path, workdir: Path) -> Path:
+    """Guarantee OpenCV can read this file, transcoding to H.264 if it cannot.
+
+    Raises rather than returning an unreadable file: a video that decodes to
+    nothing yields zero shots, and a zero-shot run must never be mistaken for
+    "the heuristic found nothing".
+    """
+    from .media import probe_video_codec, transcode
+
+    codec = probe_video_codec(path)
+    if read_frame_count(path) > 0:
+        return path
+
+    log.warning(
+        "%s: OpenCV cannot decode %s — transcoding to H.264 before analysis",
+        path.name, codec or "unknown codec",
+    )
+    dest = workdir / f"{path.stem}.h264.mp4"
+    try:
+        transcode(path, dest)
+    except Exception as exc:
+        raise EventsError(
+            f"cannot decode {codec or 'unknown codec'} — no frames read, "
+            f"and transcoding to H.264 failed: {exc}"
+        ) from exc
+
+    if read_frame_count(dest) == 0:
+        raise EventsError(
+            f"cannot decode {codec or 'unknown codec'} — no frames read, "
+            "even after transcoding to H.264"
+        )
+    return dest
+
+
 def cut_clip(src: Path, dest: Path, center: float, seconds: float = CLIP_SECONDS) -> Path:
     """A `seconds`-long mp4 centred on `center`."""
     start = max(0.0, center - seconds / 2.0)
@@ -337,11 +400,36 @@ def cut_clip(src: Path, dest: Path, center: float, seconds: float = CLIP_SECONDS
 # --- orchestration ----------------------------------------------------------
 
 
-def analyse_video(path: Path, video_id: str, title: str) -> List[Event]:
+def probe_video_codec_safe(path: Path) -> str:
+    """Codec name for an error message; never raises out of an error path."""
+    try:
+        from .media import probe_video_codec
+
+        return probe_video_codec(path) or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def analyse_video(path: Path, video_id: str, title: str, workdir: Path) -> List[Event]:
     """Everything model-shaped for one video, in one place."""
+    from .media import probe_duration
+
+    path = ensure_decodable(path, workdir)
+
     shots = detect_shots(path)
     log.info("%s: %d shots", video_id, len(shots))
+
+    if not shots:
+        # A real video always has at least one shot. Zero means the decoder
+        # produced nothing, which is a failure to report — not an empty result.
+        duration = probe_duration(path)
+        raise EventsError(
+            f"0 shots from a {duration:.0f}s video — the decoder returned nothing "
+            f"(codec {probe_video_codec_safe(path)}); this is a decode failure, not a result"
+        )
+
     if len(shots) < 3:
+        # Genuinely too few shots for a cutaway to sit between two others.
         return []
 
     samples = detect_faces(path, sample_times(shots))
@@ -391,6 +479,7 @@ def run(
     log.info("analysing %d video(s) from %s", len(files), hf_repo)
 
     by_video: Dict[str, List[Event]] = {}
+    failures: Dict[str, str] = {}
     with tempfile.TemporaryDirectory(prefix="vedit-events-") as tmp:
         workdir = Path(tmp)
         for name in files:
@@ -399,11 +488,16 @@ def run(
                 local = Path(hf_hub_download(
                     hf_repo, name, repo_type="dataset", token=token, local_dir=str(workdir)
                 ))
-                by_video[video_id] = analyse_video(local, video_id, video_id)
+                by_video[video_id] = analyse_video(local, video_id, video_id, workdir)
                 local.unlink(missing_ok=True)
             except Exception as exc:  # one bad video must not end the run
-                log.warning("%s: skipped — %s", video_id, exc)
+                log.warning("%s: FAILED — %s", video_id, exc)
+                failures[video_id] = str(exc)
                 by_video[video_id] = []
+
+        analysed = len(files) - len(failures)
+        if failures:
+            log.warning("%d of %d video(s) failed to analyse", len(failures), len(files))
 
         chosen = sample_evenly(by_video, cap)
         events = [e for items in chosen.values() for e in items]
@@ -411,8 +505,24 @@ def run(
         log.info("%d event(s) after sampling to a cap of %d", len(events), cap)
 
         if not events:
+            # Distinguish "the heuristic ran and found nothing" from "the
+            # heuristic never ran". Only the first is a result about the signal.
+            if analysed == 0:
+                detail = "; ".join(f"{k}: {v}" for k, v in failures.items())
+                raise EventsError(
+                    f"no video could be analysed — {len(failures)} of {len(files)} failed. "
+                    f"This is NOT a 'no signal' result; the heuristic never ran. {detail}"
+                )
+            if failures:
+                detail = "; ".join(f"{k}: {v}" for k, v in failures.items())
+                raise EventsError(
+                    f"no candidate events found across the {analysed} video(s) that "
+                    f"analysed, but {len(failures)} failed and were never examined. "
+                    f"Fix those before reading this as a 'no signal' result. {detail}"
+                )
             raise EventsError(
-                "no candidate events found — the heuristic caught nothing on this input"
+                f"no candidate events found — the heuristic ran on all {analysed} "
+                "video(s) and caught nothing. This is a result about the signal."
             )
 
         clips_dir = workdir / "clips"
@@ -472,6 +582,8 @@ def run(
     return {
         "events": len(uploaded),
         "videos": len([v for v in by_video.values() if v]),
+        "analysed": analysed,
+        "failed": failures,
         "dataset_url": f"https://huggingface.co/datasets/{out_repo}",
         "contact_sheet_url": (
             f"https://huggingface.co/datasets/{out_repo}/resolve/main/contact_sheet.html"
@@ -501,6 +613,11 @@ def main(argv=None) -> int:
         return 1
 
     print(f"\n{result['events']} event(s) from {result['videos']} video(s)")
+    if result.get("failed"):
+        print(f"WARNING: {len(result['failed'])} video(s) failed to analyse and were "
+              "not examined — the counts above are not over the full input:")
+        for video_id, error in result["failed"].items():
+            print(f"  {video_id}: {error}")
     print(f"dataset:       {result['dataset_url']}")
     print(f"contact sheet: {result['contact_sheet_url']}")
     return 0

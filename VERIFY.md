@@ -25,12 +25,13 @@ pip install --break-system-packages -e '.[dev]'
 pytest -q
 ```
 
-Expect **110 passed**. The suite covers, entirely offline:
+Expect **120 passed**. The suite covers, entirely offline:
 
 | Area | What is actually checked |
 |---|---|
 | `test_select.py` | duration bounds (inclusive at 360/1200), live exclusion, 3-year cutoff, view ranking, one dead channel not sinking the run, `videos.txt` round-tripping into the fetch parser |
 | `test_events.py` | the candidate heuristic and its rejections, sub-half-second shots still getting sampled, transcript windowing, even sampling to the cap, HTML escaping of untrusted titles |
+| `test_events.py` (decode) | H.264 preferred ahead of the fallback in the selector, undecodable files transcoded then used, 0-shots-on-a-real-video raising, and — the regression — a total decode failure never being reported as "no signal" |
 | `test_fetch.py` | manifest shape matching what `sync-fetched` reads, skip-when-cached, re-fetch when the manifest is missing, one failure not ending the batch |
 | `test_ingest/render/media/sync/videos` | the pre-existing pipeline, unchanged |
 
@@ -82,6 +83,41 @@ vedit status
 counterparts — yt-dlp enumeration, HF upload, whisper, MediaPipe — have never
 run. Part 1 passing means the logic and the wiring are right; it says nothing
 about whether YouTube will serve Kaggle or whether the heuristic finds anything.
+
+---
+
+## Before re-running: the cached AV1 files
+
+The first smoke run downloaded three videos as **AV1-in-mp4**. OpenCV on Kaggle
+cannot decode AV1, so PySceneDetect reported `0 shots` for every one and the
+heuristic never executed — which the old code then reported as "no candidate
+events", i.e. a decode failure wearing a result's clothing.
+
+**Those three files in `aksklhere/vedit-raw-cache` are unusable as they stand.**
+Pick one:
+
+- **Delete them** from the dataset (HF web UI → Files → delete), then re-run
+  `python -m vedit.fetch`. The new selector prefers H.264, so the replacements
+  will be analysable directly. Also delete the matching `manifests/*.json`, or
+  `fetch` will consider them cached and skip.
+- **Leave them.** `vedit.events` now transcodes anything OpenCV can't read to
+  H.264 before analysis. It works, but costs an ffmpeg pass per video every run.
+
+Deleting is better if you're re-running more than once.
+
+Verify what you have:
+
+```python
+from huggingface_hub import HfApi, hf_hub_download
+from vedit.media import probe_video_codec
+api = HfApi()
+for name in [f for f in api.list_repo_files("aksklhere/vedit-raw-cache",
+                                            repo_type="dataset") if f.endswith(".mp4")]:
+    path = hf_hub_download("aksklhere/vedit-raw-cache", name, repo_type="dataset")
+    print(f"{name}: {probe_video_codec(path)}")
+```
+
+Anything printing `av1` is affected; `h264` is fine.
 
 ---
 
@@ -162,7 +198,10 @@ already cached, and `fetch` will skip them.
 | `Sign in to confirm you're not a bot` | YouTube is blocking the IP. Kaggle is usually fine; Actions never is. Retry later, or fall back to `vedit ingest --file`. |
 | `HF_TOKEN is not set` | Cell 2 didn't run, or the secret is named differently. |
 | `401` on upload | The token is read-only. It needs **write**. |
-| `no candidate events found` | The heuristic found nothing. That is a **result**, not a crash — report it. |
+| `no candidate events found — the heuristic ran on all N video(s)` | A genuine **result**: it looked and found nothing. Report it. |
+| `no video could be analysed … NOT a 'no signal' result` | Every video failed. The heuristic never ran — read the per-video reasons that follow. |
+| `… but N failed and were never examined` | Partial failure. Do not read this as "no signal" until the failures are fixed. |
+| `cannot decode <codec> — no frames read` | OpenCV can't read that codec and the H.264 fallback also failed. Re-fetch the video. |
 | Whisper OOM | No GPU. Lower `--limit-videos`, or accept the wait. |
 
 ### Bring the results back
