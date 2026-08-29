@@ -23,10 +23,27 @@ pip install --break-system-packages -e .
 pip install --break-system-packages pytest
 ```
 
-Note on sandboxed sessions: outbound HTTPS goes through a policy-enforcing egress
-proxy that may deny `www.youtube.com`, in which case `vedit ingest` fails at the
-yt-dlp call with a `403 Forbidden` tunnel error. That is an environment policy,
-not a pipeline bug — every other stage runs offline against `store/raw/`.
+## Where downloads run
+
+`vedit ingest` is the only stage that touches the network, and it is meant to run
+**outside** any sandboxed/agent environment — locally, or on Kaggle. YouTube
+serves media from `googlevideo.com` CDN hosts that rotate per request, so an
+egress allowlist is not a workable approach; don't try to open one.
+
+In an agent session the egress proxy denies `www.youtube.com` and ingest fails at
+the yt-dlp call with `Tunnel connection failed: 403 Forbidden`. That is the
+environment's policy, not a pipeline bug, and it is *not* fixed by dropping the
+local sandbox — the proxy sits below that layer. When ingest is needed from such
+a session, hand the command to a human to run.
+
+Every other stage (`render`, `status`, the tests) is fully offline: it reads what
+is already in `store/raw/` and needs nothing but ffmpeg. So the normal split is
+to ingest outside the sandbox, then do all remaining work inside it.
+
+Watch for a stale short-circuit when testing: because ingest keys on `video_id`,
+a manifest row that was seeded by hand will make a later *real* ingest print
+`already ingested` and skip the download. Clear the row (or `store/`) before
+treating an ingest run as genuine.
 
 ## Usage
 
