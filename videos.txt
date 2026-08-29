@@ -1,0 +1,6 @@
+# Source videos for the vedit pipeline — one YouTube URL per line.
+# Lines starting with '#' are comments, as is anything after ' #'.
+# Add a URL, then re-run the fetch-videos workflow; already-cached videos are
+# skipped, so re-running is cheap.
+
+https://m.youtube.com/watch?v=m0FYJ3s67hg

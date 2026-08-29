@@ -58,6 +58,39 @@ vedit status                                      # manifest entries and job sta
 runs (see below). Download the source however you like, then hand vedit the
 file; everything downstream is identical to the yt-dlp path.
 
+### Fetching through CI
+
+YouTube is unreachable from the dev environments, so Actions does the fetching:
+
+```
+videos.txt ──> [Actions: fetch-videos] ──> HF dataset aksklhere/vedit-raw-cache
+                        │
+                        └──> manifests/<video_id>.json (committed)
+                                        │
+                          vedit sync-fetched ──> store/raw/
+```
+
+Add a URL to `videos.txt`, run the workflow, then `vedit sync-fetched` locally.
+
+```
+gh workflow run fetch-videos.yml
+```
+
+The workflow is `workflow_dispatch`-only and idempotent — a video already in the
+cache with a manifest is skipped, so re-running after adding one URL costs one
+existence check per already-cached video. It needs a `HF_TOKEN` repository
+secret with write access to the dataset; the token is read from the environment
+and never appears in a command line or log.
+
+Three jobs: `plan` turns `videos.txt` into a matrix, `fetch` runs up to 4 in
+parallel (`fail-fast: false`, so one dead URL doesn't cost the rest), and
+`collect` commits every manifest in a single push. Manifests are one file per
+video rather than a shared jsonl specifically so parallel jobs never contend.
+
+`vedit sync-fetched` ingests anything in `manifests/` that the local manifest
+table lacks. It re-sniffs each file's container locally rather than trusting the
+json, and one failed download does not abandon the others.
+
 ### Containers
 
 The source container is sniffed from the file's own bytes — never from its

@@ -1,5 +1,7 @@
 # Downloaded video and render output — never commit these.
 store/
+# Scratch dir the fetch workflow downloads into.
+_fetch/
 
 __pycache__/
 *.py[cod]

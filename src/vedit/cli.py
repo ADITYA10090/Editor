@@ -11,6 +11,7 @@ from .ingest import ingest_url as run_ingest_url
 from .media import MediaError
 from .render import RenderError
 from .render import render as run_render
+from .sync import sync_fetched as run_sync_fetched
 
 
 def _fmt_duration(seconds) -> str:
@@ -89,6 +90,37 @@ def render(video_id):
     if result.already_rendered:
         click.echo("already rendered")
     click.echo(f"output: {result.artifact_path}")
+
+
+@cli.command("sync-fetched")
+@click.option(
+    "--manifests-root",
+    default=".",
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Directory containing the manifests/ folder (default: cwd).",
+)
+def sync_fetched_cmd(manifests_root):
+    """Ingest anything CI has fetched into the HF cache but the store lacks."""
+    conn = db.connect()
+    try:
+        results = run_sync_fetched(conn, manifests_root, on_event=click.echo)
+    except (IngestError, MediaError) as exc:
+        raise click.ClickException(str(exc))
+    finally:
+        conn.close()
+
+    if not results:
+        click.echo("no manifests found — has the fetch workflow run?")
+        return
+
+    synced = [r for r in results if not r.skipped and r.error is None]
+    skipped = [r for r in results if r.skipped]
+    failed = [r for r in results if r.error is not None]
+    click.echo(f"\n{len(synced)} ingested, {len(skipped)} already present, {len(failed)} failed")
+    if failed:
+        raise click.ClickException(
+            "failed: " + ", ".join(f"{r.video_id} ({r.error})" for r in failed)
+        )
 
 
 @cli.command()
