@@ -33,24 +33,52 @@ class SelectError(RuntimeError):
 
 @dataclass
 class FilterStats:
-    """Why entries were dropped — printed so a thin result is explainable."""
+    """Why entries were dropped in the cheap flat pass.
+
+    Deliberately says nothing about dates: flat enumeration almost never carries
+    upload_date, so any age claim at this stage would be fiction.
+    """
 
     total: int = 0
     kept: int = 0
     no_duration: int = 0
     bad_duration: int = 0
     live: int = 0
-    too_old: int = 0
-    unknown_date_kept: int = 0
 
     def summary(self) -> str:
         return (
             f"{self.kept}/{self.total} kept "
             f"(dropped: {self.bad_duration} duration, {self.live} live, "
-            f"{self.too_old} older than {MAX_AGE_YEARS}y, "
-            f"{self.no_duration} missing duration"
-            f"; {self.unknown_date_kept} kept with unknown date)"
+            f"{self.no_duration} missing duration; age not checked yet)"
         )
+
+
+@dataclass
+class DateStats:
+    """What the real date check actually did — or that it did not run."""
+
+    checked: int = 0
+    kept: int = 0
+    too_old: int = 0
+    unknown_kept: int = 0
+    errors: int = 0
+    skipped: bool = False
+
+    def summary(self) -> str:
+        if self.skipped:
+            return (
+                f"age filter NOT APPLIED (--skip-date-check) — the {MAX_AGE_YEARS}-year "
+                "cutoff did not run and nothing was excluded for being old"
+            )
+        parts = [
+            f"age checked on {self.checked} candidate(s): {self.kept} within "
+            f"{MAX_AGE_YEARS}y, {self.too_old} too old"
+        ]
+        if self.unknown_kept:
+            parts.append(f"{self.unknown_kept} kept with no date available")
+        if self.errors:
+            parts.append(f"{self.errors} lookup error(s)")
+        return ", ".join(parts)
 
 
 def parse_channels(text: str) -> List[str]:
@@ -107,22 +135,24 @@ def _is_live(entry: Dict) -> bool:
     return bool(entry.get("is_live") or entry.get("was_live"))
 
 
+def _cutoff_date(today: date, max_age_years: int) -> date:
+    return date(today.year - max_age_years, today.month, min(today.day, 28))
+
+
 def filter_entries(
     entries: Iterable[Dict],
     today: Optional[date] = None,
     min_duration: float = MIN_DURATION,
     max_duration: float = MAX_DURATION,
-    max_age_years: int = MAX_AGE_YEARS,
 ) -> tuple:
-    """Apply the selection rules. Returns (kept, stats).
+    """The cheap flat pass: duration and live status only. Returns (kept, stats).
 
-    An entry with no upload_date is KEPT: flat enumeration often omits the
-    date, and dropping those would silently discard most of a channel. The
-    count is reported so a surprising result is traceable.
+    Age is NOT checked here. Flat enumeration omits upload_date, so filtering on
+    it at this stage silently does nothing — which is exactly what it did, while
+    reporting hundreds of videos as "kept with unknown date" and implying a
+    cutoff had been applied. The real check is `take_recent`, after ranking,
+    where it costs a bounded number of per-video lookups.
     """
-    today = today or datetime.now(timezone.utc).date()
-    cutoff = date(today.year - max_age_years, today.month, min(today.day, 28))
-
     kept: List[Dict] = []
     stats = FilterStats()
 
@@ -146,27 +176,90 @@ def filter_entries(
             stats.live += 1
             continue
 
-        uploaded = _parse_upload_date(entry.get("upload_date") or entry.get("timestamp"))
-        if uploaded is None:
-            stats.unknown_date_kept += 1
-        elif uploaded < cutoff:
-            stats.too_old += 1
-            continue
-
         kept.append(entry)
 
     stats.kept = len(kept)
     return kept, stats
 
 
-def rank_and_take(entries: Sequence[Dict], top_n: int) -> List[Dict]:
+def rank(entries: Sequence[Dict]) -> List[Dict]:
     """Most-viewed first. Missing view_count sorts last rather than crashing."""
-    ordered = sorted(
+    return sorted(
         entries,
         key=lambda e: (e.get("view_count") or 0, e.get("id") or ""),
         reverse=True,
     )
-    return list(ordered[:top_n])
+
+
+def rank_and_take(entries: Sequence[Dict], top_n: int) -> List[Dict]:
+    return rank(entries)[:top_n]
+
+
+def fetch_upload_date(video_id: str) -> Optional[date]:
+    """Resolve one video's real upload date with a non-flat lookup."""
+    import yt_dlp
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "skip_download": True,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(watch_url(video_id), download=False)
+    if not info:
+        return None
+    return _parse_upload_date(info.get("upload_date") or info.get("timestamp"))
+
+
+def take_recent(
+    ranked: Sequence[Dict],
+    top_n: int,
+    today: Optional[date] = None,
+    max_age_years: int = MAX_AGE_YEARS,
+    date_fetcher=fetch_upload_date,
+) -> tuple:
+    """Walk the ranked list resolving real dates until `top_n` pass the cutoff.
+
+    Bounded work: it stops as soon as it has enough, so the cost is top_n plus
+    however many recent-but-too-old videos it steps over — not the whole channel.
+    Filtering after ranking rather than before is what keeps it affordable.
+    """
+    today = today or datetime.now(timezone.utc).date()
+    cutoff = _cutoff_date(today, max_age_years)
+
+    chosen: List[Dict] = []
+    stats = DateStats()
+
+    for entry in ranked:
+        if len(chosen) >= top_n:
+            break
+        stats.checked += 1
+
+        try:
+            uploaded = date_fetcher(entry["id"])
+        except Exception as exc:
+            # A lookup failure must not silently drop a video that may be fine.
+            log.debug("%s: date lookup failed — %s", entry.get("id"), exc)
+            stats.errors += 1
+            stats.unknown_kept += 1
+            chosen.append(entry)
+            continue
+
+        if uploaded is None:
+            stats.unknown_kept += 1
+            chosen.append(entry)
+            continue
+
+        entry["upload_date"] = uploaded.strftime("%Y%m%d")
+        if uploaded < cutoff:
+            stats.too_old += 1
+            continue
+
+        stats.kept += 1
+        chosen.append(entry)
+
+    return chosen, stats
 
 
 def watch_url(video_id: str) -> str:
@@ -220,6 +313,7 @@ def build_selection(
     by_channel: Dict[str, List[Dict]],
     top_n: int,
     generated_at: Optional[str] = None,
+    date_check_applied: bool = True,
 ) -> Dict:
     return {
         "generated_at": generated_at or datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -227,7 +321,10 @@ def build_selection(
         "filters": {
             "min_duration": MIN_DURATION,
             "max_duration": MAX_DURATION,
-            "max_age_years": MAX_AGE_YEARS,
+            # Recorded honestly: null when the check was skipped, so a consumer
+            # cannot mistake an unfiltered selection for a filtered one.
+            "max_age_years": MAX_AGE_YEARS if date_check_applied else None,
+            "age_filter_applied": date_check_applied,
         },
         "channels": [
             {
@@ -256,8 +353,13 @@ def select(
     top_n: int = DEFAULT_TOP,
     root=None,
     enumerator=enumerate_channel,
+    date_fetcher=fetch_upload_date,
+    skip_date_check: bool = False,
 ) -> Dict:
-    """Enumerate, filter and rank every channel. A failing channel is skipped."""
+    """Enumerate, filter, rank and age-check every channel.
+
+    A failing channel is skipped rather than sinking the run.
+    """
     root = Path(root or ".")
     by_channel: Dict[str, List[Dict]] = {}
 
@@ -270,14 +372,22 @@ def select(
             continue
 
         kept, stats = filter_entries(entries)
-        chosen = rank_and_take(kept, top_n)
-        log.info("%s: %s -> top %d", channel, stats.summary(), len(chosen))
+        ranked = rank(kept)
+
+        if skip_date_check:
+            chosen = ranked[:top_n]
+            date_stats = DateStats(skipped=True)
+        else:
+            chosen, date_stats = take_recent(ranked, top_n, date_fetcher=date_fetcher)
+
+        log.info("%s: %s", channel, stats.summary())
+        log.info("%s: %s -> %d selected", channel, date_stats.summary(), len(chosen))
         by_channel[channel] = chosen
 
     videos_txt = root / "videos.txt"
     videos_txt.write_text(render_videos_txt(by_channel), encoding="utf-8")
 
-    selection = build_selection(by_channel, top_n)
+    selection = build_selection(by_channel, top_n, date_check_applied=not skip_date_check)
     (root / "selection.json").write_text(
         json.dumps(selection, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -290,6 +400,12 @@ def main(argv=None) -> int:
                         help=f"videos per channel (default {DEFAULT_TOP})")
     parser.add_argument("--channels-file", default="channels.txt")
     parser.add_argument("--root", default=".", help="where to write videos.txt/selection.json")
+    parser.add_argument(
+        "--skip-date-check",
+        action="store_true",
+        help="skip the per-video upload-date lookup. Faster, but the "
+             f"{MAX_AGE_YEARS}-year cutoff then does not run at all.",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -300,11 +416,16 @@ def main(argv=None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    selection = select(channels, top_n=args.top, root=args.root)
+    selection = select(
+        channels, top_n=args.top, root=args.root, skip_date_check=args.skip_date_check
+    )
 
     total = sum(c["count"] for c in selection["channels"])
     empty = [c["channel"] for c in selection["channels"] if c["count"] == 0]
     print(f"\nselected {total} video(s) across {len(selection['channels'])} channel(s)")
+    if args.skip_date_check:
+        print(f"  NOTE: the {MAX_AGE_YEARS}-year age filter was NOT applied "
+              "(--skip-date-check); this selection may include old videos")
     for channel in empty:
         print(f"  warning: {channel} contributed nothing")
     print(f"wrote {Path(args.root) / 'videos.txt'} and {Path(args.root) / 'selection.json'}")

@@ -88,12 +88,15 @@ def fetch_one(
     dataset: str,
     root: Path,
     workdir: Path,
+    force: bool = False,
 ) -> FetchResult:
     video_id = entry["video_id"]
     path_in_repo = hfcache.remote_name(video_id)
     manifest = hfcache.manifest_path(video_id, root)
 
-    if manifest.exists() and api.file_exists(dataset, path_in_repo, repo_type="dataset"):
+    if not force and manifest.exists() and api.file_exists(
+        dataset, path_in_repo, repo_type="dataset"
+    ):
         log.info("%s: already cached", video_id)
         return FetchResult(video_id, "skipped", hfcache.hf_resolve_url(video_id, dataset))
 
@@ -131,6 +134,7 @@ def fetch_all(
     dataset: str = hfcache.DATASET,
     root=None,
     token: Optional[str] = None,
+    force: bool = False,
 ) -> List[FetchResult]:
     root = Path(root or ".")
     token = token or hfcache.hf_token(root)
@@ -139,12 +143,15 @@ def fetch_all(
             "HF_TOKEN is not set — export it or put it in .env (see .env.example)"
         )
 
+    if force:
+        log.warning("--force-refetch: re-downloading and OVERWRITING every cached file")
+
     api = _api(dataset, token)
     results: List[FetchResult] = []
     with tempfile.TemporaryDirectory(prefix="vedit-fetch-") as tmp:
         workdir = Path(tmp)
         for entry in entries:
-            results.append(fetch_one(api, entry, dataset, root, workdir))
+            results.append(fetch_one(api, entry, dataset, root, workdir, force=force))
     return results
 
 
@@ -153,6 +160,12 @@ def main(argv=None) -> int:
     parser.add_argument("--urls-file", default="videos.txt")
     parser.add_argument("--hf-repo", default=hfcache.DATASET)
     parser.add_argument("--root", default=".")
+    parser.add_argument(
+        "--force-refetch",
+        action="store_true",
+        help="re-download and overwrite even when the file is already in the cache "
+             "(use after a bad fetch, e.g. videos cached in an undecodable codec)",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -168,7 +181,9 @@ def main(argv=None) -> int:
         return 1
 
     try:
-        results = fetch_all(entries, dataset=args.hf_repo, root=args.root)
+        results = fetch_all(
+            entries, dataset=args.hf_repo, root=args.root, force=args.force_refetch
+        )
     except FetchError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

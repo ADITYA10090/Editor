@@ -25,13 +25,15 @@ pip install --break-system-packages -e '.[dev]'
 pytest -q
 ```
 
-Expect **120 passed**. The suite covers, entirely offline:
+Expect **134 passed**. The suite covers, entirely offline:
 
 | Area | What is actually checked |
 |---|---|
-| `test_select.py` | duration bounds (inclusive at 360/1200), live exclusion, 3-year cutoff, view ranking, one dead channel not sinking the run, `videos.txt` round-tripping into the fetch parser |
+| `test_select.py` | duration bounds (inclusive at 360/1200), live exclusion, view ranking, one dead channel not sinking the run, `videos.txt` round-tripping into the fetch parser |
 | `test_events.py` | the candidate heuristic and its rejections, sub-half-second shots still getting sampled, transcript windowing, even sampling to the cap, HTML escaping of untrusted titles |
 | `test_events.py` (decode) | H.264 preferred ahead of the fallback in the selector, undecodable files transcoded then used, 0-shots-on-a-real-video raising, and — the regression — a total decode failure never being reported as "no signal" |
+| `test_select.py` (age) | that the flat pass no longer *claims* to filter by age, that the real post-ranking check drops old videos and still fills top-N, that it stops as soon as N pass, and that a failed date lookup keeps the video rather than dropping it |
+| `test_fetch.py` (force) | `--force-refetch` overwriting a cached file and its stale manifest, and the default still skipping |
 | `test_fetch.py` | manifest shape matching what `sync-fetched` reads, skip-when-cached, re-fetch when the manifest is missing, one failure not ending the batch |
 | `test_ingest/render/media/sync/videos` | the pre-existing pipeline, unchanged |
 
@@ -88,24 +90,33 @@ about whether YouTube will serve Kaggle or whether the heuristic finds anything.
 
 ## Before re-running: the cached AV1 files
 
-The first smoke run downloaded three videos as **AV1-in-mp4**. OpenCV on Kaggle
+The early smoke runs downloaded videos as **AV1-in-mp4**. OpenCV on Kaggle
 cannot decode AV1, so PySceneDetect reported `0 shots` for every one and the
 heuristic never executed — which the old code then reported as "no candidate
 events", i.e. a decode failure wearing a result's clothing.
 
-**Those three files in `aksklhere/vedit-raw-cache` are unusable as they stand.**
-Pick one:
+**The six files currently in `aksklhere/vedit-raw-cache` are AV1.** Fix them in
+one command — this is what `--force-refetch` is for:
 
-- **Delete them** from the dataset (HF web UI → Files → delete), then re-run
-  `python -m vedit.fetch`. The new selector prefers H.264, so the replacements
-  will be analysable directly. Also delete the matching `manifests/*.json`, or
-  `fetch` will consider them cached and skip.
-- **Leave them.** `vedit.events` now transcodes anything OpenCV can't read to
-  H.264 before analysis. It works, but costs an ffmpeg pass per video every run.
+```bash
+python -m vedit.fetch --urls-file videos.txt --force-refetch
+```
 
-Deleting is better if you're re-running more than once.
+It ignores the cache check and re-downloads every listed video, overwriting the
+HF copy and its manifest. The selector now prefers H.264, so the replacements
+are directly analysable.
 
-Verify what you have:
+Two alternatives, neither as good:
+
+- **Delete them** in the HF web UI (Files → delete) *and* delete the matching
+  `manifests/*.json`, then run `fetch` normally. Equivalent, more steps.
+- **Leave them.** `vedit.events` transcodes anything OpenCV can't read to H.264
+  before analysing. It works, but costs an ffmpeg pass per video on every run.
+
+Use `--force-refetch` only when you mean it: it re-downloads everything in
+`videos.txt`, so on a large list it is a full re-fetch, not a repair.
+
+Check what you have first:
 
 ```python
 from huggingface_hub import HfApi, hf_hub_download
@@ -161,7 +172,7 @@ os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
 
 | Cell | Expected |
 |---|---|
-| 3 | a per-channel filter summary, then `selected N video(s) across 3 channel(s)` |
+| 3 | a flat-filter summary, then an `age checked on N candidate(s)` line, then `selected N video(s) across 3 channel(s)` |
 | 4 | `fetched N, skipped 0, failed 0` on a first run; `skipped N` on a re-run |
 | 5 | shot and candidate counts per video, then a `contact_sheet.html` URL |
 
@@ -213,3 +224,35 @@ vedit render <video_id>
 ```
 
 `sync-fetched` needs `HF_TOKEN` locally only if the dataset is private.
+
+---
+
+## The age filter now actually runs
+
+Earlier runs printed `295 kept with unknown date` / `422 kept with unknown date`.
+That was the 3-year cutoff doing **nothing**: flat channel enumeration does not
+carry `upload_date`, so every video fell into the "unknown, keep it" branch while
+the summary implied a filter had been applied.
+
+It is now two stages:
+
+1. **Flat pass** — duration and live status only. Its summary ends
+   `age not checked yet`, because at that point it hasn't been.
+2. **After ranking** — a real per-video lookup resolves the upload date, walking
+   down the ranked list until `--top N` videos pass the cutoff. Old ones are
+   stepped over, so you still get N.
+
+The cost is bounded by N, not by channel size: selecting 15 from a 400-video
+channel costs roughly 15–30 lookups, not 400. Expect the `select` step to take
+noticeably longer than before — that is the check doing its job.
+
+```
+age checked on 8 candidate(s): 4 within 3y, 4 too old -> 4 selected
+```
+
+To skip it, `--skip-date-check`. The summary and `selection.json` then say so
+explicitly (`age_filter_applied: false`, `max_age_years: null`) so an unfiltered
+selection can never be mistaken for a filtered one.
+
+A video whose date lookup fails or returns nothing is **kept** and counted
+separately — a rate-limit shouldn't silently shrink your selection.

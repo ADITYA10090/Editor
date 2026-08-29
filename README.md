@@ -79,14 +79,32 @@ python -m vedit.fetch --urls-file videos.txt   # download + upload to the HF cac
 vedit sync-fetched                        # HF cache -> local store (runs anywhere)
 ```
 
-`select` enumerates each channel flat (nothing downloaded), keeps videos of
-6–20 minutes that aren't livestreams and aren't older than three years, ranks by
-view count and takes the top N **per channel**. A channel that fails to
-enumerate is logged and skipped rather than sinking the run.
+`select` works in two stages, because the cheap data and the trustworthy data
+are not the same data:
+
+1. **Flat enumeration** (nothing downloaded) keeps videos of 6–20 minutes that
+   aren't livestreams, then ranks by view count.
+2. **A real per-video date lookup** walks down that ranking until N videos pass
+   the three-year cutoff, stepping over older ones so you still get N.
+
+The age check has to happen at stage 2: flat enumeration does not return
+`upload_date`, so filtering on it earlier silently does nothing — which it did,
+while reporting hundreds of videos as "kept with unknown date" and implying a
+cutoff had been applied. The cost is bounded by N rather than channel size.
+`--skip-date-check` skips stage 2, and then says so in both the summary and
+`selection.json` (`age_filter_applied: false`) so an unfiltered selection cannot
+be mistaken for a filtered one.
+
+A channel that fails to enumerate is logged and skipped rather than sinking the
+run; a video whose date lookup fails is kept and counted, since a rate-limit
+shouldn't quietly shrink the selection.
 
 `fetch` is idempotent: a video already in the cache *with a manifest* is
 skipped, so re-running after adding URLs is cheap. A video cached without a
 manifest is re-fetched, since `sync-fetched` cannot see it otherwise.
+`--force-refetch` overrides all of that and re-downloads every listed video,
+overwriting the cached copy and its manifest — for repairing a cache full of
+files fetched in a codec that can't be analysed.
 
 #### Why not GitHub Actions
 

@@ -54,41 +54,43 @@ def test_repo_channels_txt_lists_the_three_channels():
     (1201, False),  # just over 20 min
 ])
 def test_duration_bounds_are_inclusive(duration, kept):
-    result, _ = sel.filter_entries([entry(duration=duration)], today=TODAY)
+    result, _ = sel.filter_entries([entry(duration=duration)])
     assert bool(result) is kept
 
 
 @pytest.mark.parametrize("status", ["is_live", "was_live", "is_upcoming", "post_live"])
 def test_live_content_is_excluded(status):
-    result, stats = sel.filter_entries([entry(live_status=status)], today=TODAY)
+    result, stats = sel.filter_entries([entry(live_status=status)])
     assert result == []
     assert stats.live == 1
 
 
 def test_legacy_boolean_live_flags_are_excluded():
-    result, _ = sel.filter_entries([entry(live_status=None, was_live=True)], today=TODAY)
+    result, _ = sel.filter_entries([entry(live_status=None, was_live=True)])
     assert result == []
 
 
-def test_videos_older_than_three_years_are_excluded():
+def test_flat_pass_does_not_claim_to_filter_by_age():
+    """The regression: flat enumeration has no upload_date, so an age filter here
+    did nothing while the summary implied it had run."""
     fresh = entry("fresh000000", upload="20250601")
     stale = entry("stale000000", upload="20200601")
-    result, stats = sel.filter_entries([fresh, stale], today=TODAY)
-    assert [e["id"] for e in result] == ["fresh000000"]
-    assert stats.too_old == 1
+    result, stats = sel.filter_entries([fresh, stale])
+    assert len(result) == 2, "the flat pass must not pretend to check age"
+    assert "age not checked yet" in stats.summary()
+    assert not hasattr(stats, "too_old")
 
 
 def test_missing_duration_is_dropped():
-    result, stats = sel.filter_entries([entry(duration=None)], today=TODAY)
+    result, stats = sel.filter_entries([entry(duration=None)])
     assert result == []
     assert stats.no_duration == 1
 
 
-def test_unknown_upload_date_is_kept_but_counted():
-    """Flat enumeration often omits the date; dropping those loses whole channels."""
-    result, stats = sel.filter_entries([entry(upload=None)], today=TODAY)
-    assert len(result) == 1
-    assert stats.unknown_date_kept == 1
+def test_flat_pass_summary_never_mentions_unknown_dates():
+    """It used to report hundreds "kept with unknown date", implying a real check."""
+    _, stats = sel.filter_entries([entry(upload=None) for _ in range(5)])
+    assert "unknown date" not in stats.summary()
 
 
 def test_ranking_is_by_views_desc_and_takes_top_n():
@@ -114,6 +116,7 @@ def test_select_writes_both_outputs(tmp_path):
         top_n=2,
         root=tmp_path,
         enumerator=fake_enumerator,
+        date_fetcher=lambda vid: date(2026, 1, 1),
     )
 
     videos_txt = (tmp_path / "videos.txt").read_text()
@@ -135,6 +138,7 @@ def test_videos_txt_output_is_parseable_by_the_fetch_side(tmp_path):
         top_n=3,
         root=tmp_path,
         enumerator=lambda url: [entry(f"vid{i:08d}", views=i) for i in range(3)],
+        date_fetcher=lambda vid: date(2026, 1, 1),
     )
     parsed = parse_videos_file(tmp_path / "videos.txt")
     assert len(parsed) == 3
@@ -152,6 +156,7 @@ def test_one_failing_channel_does_not_abort_the_rest(tmp_path, caplog):
         top_n=5,
         root=tmp_path,
         enumerator=flaky,
+        date_fetcher=lambda vid: date(2026, 1, 1),
     )
 
     counts = {c["channel"]: c["count"] for c in selection["channels"]}
@@ -179,3 +184,128 @@ def test_channel_of_playlists_is_flattened(monkeypatch):
 
     entries = sel.enumerate_channel("https://youtube.com/@x")
     assert [e["id"] for e in entries] == ["nested00001", "nested00002"]
+
+
+# --- the real age check, after ranking --------------------------------------
+
+
+def test_take_recent_excludes_old_videos_using_real_dates():
+    ranked = [entry("fresh000000", views=100), entry("stale000000", views=90)]
+    dates = {"fresh000000": date(2025, 6, 1), "stale000000": date(2020, 6, 1)}
+
+    chosen, stats = sel.take_recent(ranked, 5, today=TODAY, date_fetcher=dates.get)
+
+    assert [e["id"] for e in chosen] == ["fresh000000"]
+    assert stats.too_old == 1
+    assert stats.kept == 1
+
+
+def test_take_recent_steps_past_old_videos_to_fill_top_n():
+    """Filtering after ranking must still yield N, not N-minus-the-rejects."""
+    ranked = [entry(f"v{i:010d}", views=100 - i) for i in range(6)]
+    old = {"v0000000000", "v0000000002"}
+    fetcher = lambda vid: date(2019, 1, 1) if vid in old else date(2025, 1, 1)
+
+    chosen, stats = sel.take_recent(ranked, 3, today=TODAY, date_fetcher=fetcher)
+
+    assert len(chosen) == 3
+    assert not any(e["id"] in old for e in chosen)
+    assert stats.too_old == 2
+
+
+def test_take_recent_stops_early_rather_than_checking_everything():
+    """The cost must be bounded by top_n, not by channel size."""
+    ranked = [entry(f"v{i:010d}", views=1000 - i) for i in range(500)]
+    calls = []
+
+    def counting_fetcher(vid):
+        calls.append(vid)
+        return date(2025, 1, 1)
+
+    chosen, stats = sel.take_recent(ranked, 5, today=TODAY, date_fetcher=counting_fetcher)
+
+    assert len(chosen) == 5
+    assert len(calls) == 5, "should stop as soon as top_n pass, not scan the channel"
+    assert stats.checked == 5
+
+
+def test_take_recent_keeps_a_video_whose_date_lookup_fails():
+    """A lookup error must not silently drop a video that may be perfectly fine."""
+    def boom(vid):
+        raise RuntimeError("rate limited")
+
+    chosen, stats = sel.take_recent([entry("v0000000001")], 5, today=TODAY, date_fetcher=boom)
+
+    assert len(chosen) == 1
+    assert stats.errors == 1
+    assert stats.unknown_kept == 1
+
+
+def test_take_recent_keeps_a_video_with_no_date_available():
+    chosen, stats = sel.take_recent(
+        [entry("v0000000001")], 5, today=TODAY, date_fetcher=lambda vid: None
+    )
+    assert len(chosen) == 1
+    assert stats.unknown_kept == 1
+    assert stats.too_old == 0
+
+
+def test_take_recent_records_the_resolved_date_on_the_entry():
+    chosen, _ = sel.take_recent(
+        [entry("v0000000001", upload=None)], 5, today=TODAY,
+        date_fetcher=lambda vid: date(2025, 3, 4),
+    )
+    assert chosen[0]["upload_date"] == "20250304"
+
+
+def test_date_stats_summary_reports_what_actually_ran():
+    stats = sel.DateStats(checked=10, kept=8, too_old=2)
+    assert "age checked on 10" in stats.summary()
+    assert "8 within 3y" in stats.summary()
+    assert "2 too old" in stats.summary()
+
+
+def test_skipped_date_check_says_so_loudly():
+    assert "NOT APPLIED" in sel.DateStats(skipped=True).summary()
+
+
+def test_select_with_skip_date_check_records_it_in_the_json(tmp_path):
+    selection = sel.select(
+        ["https://youtube.com/@one/videos"],
+        top_n=2,
+        root=tmp_path,
+        enumerator=lambda url: [entry(f"v{i:010d}", views=i) for i in range(3)],
+        skip_date_check=True,
+    )
+    assert selection["filters"]["age_filter_applied"] is False
+    assert selection["filters"]["max_age_years"] is None
+
+
+def test_select_with_the_date_check_records_it_in_the_json(tmp_path):
+    selection = sel.select(
+        ["https://youtube.com/@one/videos"],
+        top_n=2,
+        root=tmp_path,
+        enumerator=lambda url: [entry(f"v{i:010d}", views=i) for i in range(3)],
+        date_fetcher=lambda vid: date(2025, 1, 1),
+    )
+    assert selection["filters"]["age_filter_applied"] is True
+    assert selection["filters"]["max_age_years"] == 3
+
+
+def test_select_actually_drops_old_videos_end_to_end(tmp_path):
+    """The whole point: an old video must not reach videos.txt."""
+    def enumerator(url):
+        return [entry("newvideo001", views=100), entry("oldvideo001", views=99)]
+
+    sel.select(
+        ["https://youtube.com/@one/videos"],
+        top_n=5,
+        root=tmp_path,
+        enumerator=enumerator,
+        date_fetcher=lambda vid: date(2019, 1, 1) if vid.startswith("old") else date(2025, 1, 1),
+    )
+
+    videos_txt = (tmp_path / "videos.txt").read_text()
+    assert "newvideo001" in videos_txt
+    assert "oldvideo001" not in videos_txt

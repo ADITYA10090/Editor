@@ -126,3 +126,45 @@ def test_missing_token_is_a_clear_error(tmp_path, monkeypatch):
     monkeypatch.delenv("HF_TOKEN", raising=False)
     with pytest.raises(fetch.FetchError, match="HF_TOKEN"):
         fetch.fetch_all(entries("aaaaaaaaaaa"), root=tmp_path)
+
+
+# --- --force-refetch --------------------------------------------------------
+
+
+def test_force_refetch_overwrites_an_already_cached_video(tmp_path, monkeypatch, stub_pipeline):
+    """Needed because the cached videos are AV1 and cannot be analysed."""
+    api = FakeApi(existing=["aaaaaaaaaaa.mp4"])
+    monkeypatch.setattr(fetch, "_api", lambda dataset, token: api)
+    hfcache.write_manifest("aaaaaaaaaaa", "https://x/y.mp4", "mp4", 1.0, "e" * 64, root=tmp_path)
+
+    (result,) = fetch.fetch_all(
+        entries("aaaaaaaaaaa"), root=tmp_path, token="tok", force=True
+    )
+
+    assert result.status == "fetched"
+    assert stub_pipeline["download"] == ["aaaaaaaaaaa"]
+    assert api.uploads == ["aaaaaaaaaaa.mp4"]
+
+
+def test_force_refetch_rewrites_the_manifest(tmp_path, monkeypatch, stub_pipeline):
+    api = FakeApi(existing=["aaaaaaaaaaa.mp4"])
+    monkeypatch.setattr(fetch, "_api", lambda dataset, token: api)
+    hfcache.write_manifest("aaaaaaaaaaa", "https://stale/y.mp4", "webm", 9.0, "0" * 64,
+                           root=tmp_path)
+
+    fetch.fetch_all(entries("aaaaaaaaaaa"), root=tmp_path, token="tok", force=True)
+
+    manifest = hfcache.read_manifest(hfcache.manifest_path("aaaaaaaaaaa", tmp_path))
+    assert manifest["duration"] == 42.0, "the stale manifest must be replaced"
+    assert manifest["sha256"] == "d" * 64
+
+
+def test_without_force_the_same_video_is_still_skipped(tmp_path, monkeypatch, stub_pipeline):
+    api = FakeApi(existing=["aaaaaaaaaaa.mp4"])
+    monkeypatch.setattr(fetch, "_api", lambda dataset, token: api)
+    hfcache.write_manifest("aaaaaaaaaaa", "https://x/y.mp4", "mp4", 1.0, "e" * 64, root=tmp_path)
+
+    (result,) = fetch.fetch_all(entries("aaaaaaaaaaa"), root=tmp_path, token="tok")
+
+    assert result.status == "skipped"
+    assert stub_pipeline["download"] == []
