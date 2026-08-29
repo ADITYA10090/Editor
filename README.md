@@ -58,34 +58,71 @@ vedit status                                      # manifest entries and job sta
 runs (see below). Download the source however you like, then hand vedit the
 file; everything downstream is identical to the yt-dlp path.
 
-### Fetching through CI
+### Acquisition, on Kaggle
 
-YouTube is unreachable from the dev environments, so Actions does the fetching:
-
-```
-videos.txt ──> [Actions: fetch-videos] ──> HF dataset aksklhere/vedit-raw-cache
-                        │
-                        └──> manifests/<video_id>.json (committed)
-                                        │
-                          vedit sync-fetched ──> store/raw/
-```
-
-Add a URL to `videos.txt`, run the workflow, then `vedit sync-fetched` locally.
+Acquisition runs on Kaggle (or any machine with a residential IP), in three
+steps. Only the producer moved — `manifests/` and `sync-fetched` are unchanged.
 
 ```
-gh workflow run fetch-videos.yml
+channels.txt ──> [python -m vedit.select --top N] ──> videos.txt + selection.json
+                                                            │
+                 [python -m vedit.fetch] ──> HF aksklhere/vedit-raw-cache
+                            │
+                            └──> manifests/<video_id>.json
+                                            │
+                              vedit sync-fetched ──> store/raw/
 ```
 
-The workflow is `workflow_dispatch`-only and idempotent — a video already in the
-cache with a manifest is skipped, so re-running after adding one URL costs one
-existence check per already-cached video. It needs a `HF_TOKEN` repository
-secret with write access to the dataset; the token is read from the environment
-and never appears in a command line or log.
+```
+python -m vedit.select --top 40           # enumerate + filter + rank (no download)
+python -m vedit.fetch --urls-file videos.txt   # download + upload to the HF cache
+vedit sync-fetched                        # HF cache -> local store (runs anywhere)
+```
 
-Three jobs: `plan` turns `videos.txt` into a matrix, `fetch` runs up to 4 in
-parallel (`fail-fast: false`, so one dead URL doesn't cost the rest), and
-`collect` commits every manifest in a single push. Manifests are one file per
-video rather than a shared jsonl specifically so parallel jobs never contend.
+`select` enumerates each channel flat (nothing downloaded), keeps videos of
+6–20 minutes that aren't livestreams and aren't older than three years, ranks by
+view count and takes the top N **per channel**. A channel that fails to
+enumerate is logged and skipped rather than sinking the run.
+
+`fetch` is idempotent: a video already in the cache *with a manifest* is
+skipped, so re-running after adding URLs is cheap. A video cached without a
+manifest is re-fetched, since `sync-fetched` cannot see it otherwise.
+
+#### Why not GitHub Actions
+
+The first version of this ran as a `workflow_dispatch` Actions workflow. It is
+deleted. YouTube blocks Actions' datacenter IP ranges outright:
+
+```
+ERROR: [youtube] <id>: Sign in to confirm you're not a bot.
+```
+
+That is not a configuration problem — Actions is the environment YouTube refuses
+hardest, so the whole approach was a dead end. Everything else about the run
+worked (HF auth, `create_repo`, the existence check), which is why only the
+*producer* changed. Cookie-passing or a self-hosted runner could revive it;
+neither is worth the maintenance next to just running acquisition where the
+network already works.
+
+### The signal-check experiment
+
+```
+python -m vedit.events --hf-repo aksklhere/vedit-raw-cache \
+                       --out-repo aksklhere/vedit-experiment --limit-videos 3
+```
+
+Tests one hypothesis: **a meme insert is a short shot with no face, between two
+shots that have one** — the creator cuts away from themselves to a reaction
+image, then back. For each candidate it cuts a 3s clip and keeps the 10s of
+speech leading in, caps the set at 80 events sampled evenly across videos, and
+publishes a `contact_sheet.html` so a human can judge whether the heuristic
+caught anything real.
+
+This decides no edits. It is evidence about whether the signal exists at all,
+and it is expected that some candidates are false positives — that is the
+finding, not a bug. Needs the extra: `pip install 'vedit[events]'`
+(faster-whisper, PySceneDetect, MediaPipe). Those imports are lazy, so the base
+install and the offline test suite never touch them.
 
 ### Credentials
 
@@ -93,8 +130,8 @@ The token lives in two different places, and they are not interchangeable:
 
 | Where | Mechanism | Why |
 |---|---|---|
-| GitHub Actions | `HF_TOKEN` repository secret | `gh secret set HF_TOKEN`. A file in the repo would be committed. |
-| Local / Codespace | `HF_TOKEN` env var, or a gitignored `.env` | Only needed for a **private** dataset. |
+| Kaggle | `HF_TOKEN` from Kaggle Secrets → env var | Needed to **upload**, always. |
+| Local / Codespace | `HF_TOKEN` env var, or a gitignored `.env` | Only needed to **download** a **private** dataset. |
 
 A public dataset downloads anonymously and needs no local credential at all.
 Copy `.env.example` to `.env` if you want one; `.env` is gitignored, and the

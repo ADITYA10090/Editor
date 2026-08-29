@@ -1,0 +1,7 @@
+# Channels to select source videos from — one /videos URL per line.
+# Lines starting with '#' are comments, as is anything after ' #'.
+# Consumed by: python -m vedit.select --top N
+
+https://www.youtube.com/@slayypoint/videos
+https://www.youtube.com/@triggeredinsaan/videos
+https://www.youtube.com/@Thugesh/videos
