@@ -1,9 +1,13 @@
 """vedit command line interface."""
 
+from pathlib import Path
+
 import click
 
 from . import db
-from .ingest import ingest as run_ingest
+from .ingest import IngestError
+from .ingest import ingest_file as run_ingest_file
+from .ingest import ingest_url as run_ingest_url
 from .media import MediaError
 from .render import RenderError
 from .render import render as run_render
@@ -23,13 +27,39 @@ def cli():
 
 
 @cli.command()
-@click.argument("url")
-def ingest(url):
-    """Download YOUTUBE_URL and record it in the manifest."""
+@click.argument("url_arg", metavar="[URL]", required=False)
+@click.option("--url", "url_opt", help="Source URL to download with yt-dlp.")
+@click.option(
+    "--file",
+    "file_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Ingest a file already on disk instead of downloading.",
+)
+@click.option(
+    "--video-id",
+    help="Video id to file this under. Required with --file.",
+)
+def ingest(url_arg, url_opt, file_path, video_id):
+    """Bring a source video in and record it in the manifest.
+
+    Either download it (URL or --url) or adopt a local file (--file), which is
+    how ingest runs where the network is unavailable.
+    """
+    url = url_arg or url_opt
+    if url and file_path:
+        raise click.UsageError("pass a URL or --file, not both")
+    if not url and not file_path:
+        raise click.UsageError("pass a URL or --file")
+    if file_path and not video_id:
+        raise click.UsageError("--file requires --video-id")
+
     conn = db.connect()
     try:
-        result = run_ingest(conn, url)
-    except MediaError as exc:
+        if file_path:
+            result = run_ingest_file(conn, file_path, video_id)
+        else:
+            result = run_ingest_url(conn, url)
+    except (IngestError, MediaError) as exc:
         raise click.ClickException(str(exc))
     finally:
         conn.close()
@@ -37,10 +67,11 @@ def ingest(url):
     if result.already_ingested:
         click.echo("already ingested")
 
-    click.echo(f"video_id: {result.video_id}")
-    click.echo(f"duration: {_fmt_duration(result.duration_seconds)} ({result.duration_seconds}s)")
-    click.echo(f"sha256:   {result.sha256}")
-    click.echo(f"path:     {result.local_path}")
+    click.echo(f"video_id:  {result.video_id}")
+    click.echo(f"format:    {result.extension}")
+    click.echo(f"duration:  {_fmt_duration(result.duration_seconds)} ({result.duration_seconds}s)")
+    click.echo(f"sha256:    {result.sha256}")
+    click.echo(f"path:      {result.local_path}")
 
 
 @cli.command()
@@ -67,7 +98,7 @@ def status():
     try:
         rows = conn.execute(
             """
-            SELECT m.video_id, m.duration_seconds, m.local_path,
+            SELECT m.video_id, m.format, m.duration_seconds, m.local_path,
                    j.stage, j.state, j.attempts, j.artifact_path
             FROM manifest m
             LEFT JOIN jobs j ON j.video_id = m.video_id
@@ -81,12 +112,16 @@ def status():
         click.echo("manifest is empty — run `vedit ingest <url>`")
         return
 
-    header = f"{'VIDEO_ID':<14} {'DURATION':>8}  {'STAGE':<8} {'STATE':<8} {'ATTEMPTS':>8}  ARTIFACT"
+    header = (
+        f"{'VIDEO_ID':<14} {'FMT':<5} {'DURATION':>8}  "
+        f"{'STAGE':<8} {'STATE':<8} {'ATTEMPTS':>8}  ARTIFACT"
+    )
     click.echo(header)
     click.echo("-" * len(header))
     for row in rows:
         click.echo(
-            f"{row['video_id']:<14} {_fmt_duration(row['duration_seconds']):>8}  "
+            f"{row['video_id']:<14} {row['format'] or '-':<5} "
+            f"{_fmt_duration(row['duration_seconds']):>8}  "
             f"{row['stage'] or '-':<8} {row['state'] or '-':<8} "
             f"{row['attempts'] if row['attempts'] is not None else '-':>8}  "
             f"{row['artifact_path'] or '-'}"

@@ -48,10 +48,28 @@ treating an ingest run as genuine.
 ## Usage
 
 ```
-vedit ingest <youtube_url>   # download + hash + probe, write a manifest row
-vedit render <video_id>      # re-encode to store/render/<video_id>.mp4, write a job row
-vedit status                 # every manifest entry and its job states
+vedit ingest <youtube_url>                        # download via yt-dlp
+vedit ingest --file <path> --video-id <id>        # adopt a file already on disk
+vedit render <video_id>                           # re-encode to store/render/<video_id>.mp4
+vedit status                                      # manifest entries and job states
 ```
+
+`--file` exists because ingest often cannot run where the rest of the pipeline
+runs (see below). Download the source however you like, then hand vedit the
+file; everything downstream is identical to the yt-dlp path.
+
+### Containers
+
+The source container is sniffed from the file's own bytes — never from its
+filename, which may lie — and stored in the manifest's `format` column as a
+plain extension (`webm`, `mp4`, `mkv`, …). The raw file lands at
+`store/raw/<video_id>.<detected_ext>`. Nothing on the ingest side assumes mp4.
+
+WebM and MKV share one container, so ffprobe reports both as `matroska,webm`;
+they are told apart by the EBML DocType in the file header.
+
+Render output *is* always `.mp4` — that is the encode target (libx264/aac), not
+an assumption about the input.
 
 Both commands are idempotent. A second `ingest` of the same video prints
 `already ingested` and does not re-download; a second `render` prints
