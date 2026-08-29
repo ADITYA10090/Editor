@@ -7,6 +7,7 @@ they share it so the two cannot drift.
 """
 
 import json
+import os
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -80,13 +81,59 @@ def read_manifests(root=None) -> List[Dict]:
     )
 
 
-def download(url: str, dest: Path, chunk_size: int = 1024 * 256) -> Path:
-    """Stream a URL to disk. Kept dependency-free — urllib honours proxy env vars."""
+def _parse_env_file(path: Path) -> Dict[str, str]:
+    """Minimal KEY=VALUE reader — not worth a dependency for one variable."""
+    values: Dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key.strip()] = value
+    return values
+
+
+def hf_token(root=None) -> Optional[str]:
+    """The HF token, from the environment or a gitignored .env.
+
+    Only needed when the dataset is private; a public one downloads anonymously.
+    The environment wins, so CI (which sets HF_TOKEN from repository secrets)
+    never picks up a stray local file.
+    """
+    token = os.environ.get("HF_TOKEN")
+    if token and token.strip():
+        return token.strip()
+
+    env_file = Path(root or ".") / ".env"
+    if env_file.is_file():
+        value = _parse_env_file(env_file).get("HF_TOKEN", "").strip()
+        if value:
+            return value
+    return None
+
+
+def download(
+    url: str,
+    dest: Path,
+    chunk_size: int = 1024 * 256,
+    token: Optional[str] = None,
+) -> Path:
+    """Stream a URL to disk. Kept dependency-free — urllib honours proxy env vars.
+
+    The token travels in an Authorization header, never in the URL, so it cannot
+    leak into logs or error messages that echo the address.
+    """
     import urllib.request
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     partial = dest.with_suffix(dest.suffix + ".part")
-    with urllib.request.urlopen(url) as response, open(partial, "wb") as fh:
+    request = urllib.request.Request(url)
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(request) as response, open(partial, "wb") as fh:
         while True:
             chunk = response.read(chunk_size)
             if not chunk:

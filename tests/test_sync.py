@@ -30,8 +30,9 @@ def fake_fetch(monkeypatch, sample_mp4):
     """Stand in for the HF download; count how many times it is called."""
     calls = {"download": 0}
 
-    def _download(url, dest, chunk_size=None):
+    def _download(url, dest, chunk_size=None, token=None):
         calls["download"] += 1
+        calls["token"] = token
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(sample_mp4.read_bytes())
         return dest
@@ -111,7 +112,7 @@ def test_one_failure_does_not_abandon_the_rest(conn, store, manifests, monkeypat
         root=manifests,
     )
 
-    def _flaky(url, dest, chunk_size=None):
+    def _flaky(url, dest, chunk_size=None, token=None):
         if "zzzz" in url:
             raise OSError("connection reset")
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -137,3 +138,90 @@ def test_malformed_manifest_is_rejected(tmp_path):
     (directory / "bad.json").write_text(json.dumps({"video_id": "x"}))
     with pytest.raises(ValueError, match="hf_url"):
         hfcache.read_manifests(tmp_path)
+
+
+# --- token handling ---------------------------------------------------------
+
+
+def test_token_prefers_the_environment(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text("HF_TOKEN=from_dotenv\n")
+    monkeypatch.setenv("HF_TOKEN", "from_env")
+    assert hfcache.hf_token(tmp_path) == "from_env"
+
+
+def test_token_falls_back_to_dotenv(tmp_path, monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    (tmp_path / ".env").write_text(
+        "# a comment\n"
+        "\n"
+        'HF_TOKEN="hf_quoted_value"\n'
+        "OTHER=ignored\n"
+    )
+    assert hfcache.hf_token(tmp_path) == "hf_quoted_value"
+
+
+def test_token_is_none_when_absent(tmp_path, monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    assert hfcache.hf_token(tmp_path) is None
+
+
+def test_blank_env_var_does_not_mask_dotenv(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "   ")
+    (tmp_path / ".env").write_text("HF_TOKEN=real\n")
+    assert hfcache.hf_token(tmp_path) == "real"
+
+
+def test_token_is_sent_as_a_header_not_in_the_url(monkeypatch, tmp_path):
+    """A token in the URL would leak into logs; it must be a header."""
+    seen = {}
+
+    class _FakeResponse:
+        def read(self, n): return b""
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def _urlopen(request, *args, **kwargs):
+        seen["url"] = request.full_url
+        seen["auth"] = request.get_header("Authorization")
+        return _FakeResponse()
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+
+    hfcache.download("https://example.invalid/x.mp4", tmp_path / "x.mp4", token="secret123")
+
+    assert seen["auth"] == "Bearer secret123"
+    assert "secret123" not in seen["url"]
+
+
+def test_no_token_sends_no_auth_header(monkeypatch, tmp_path):
+    seen = {}
+
+    class _FakeResponse:
+        def read(self, n): return b""
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def _urlopen(request, *args, **kwargs):
+        seen["auth"] = request.get_header("Authorization")
+        return _FakeResponse()
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+
+    hfcache.download("https://example.invalid/x.mp4", tmp_path / "x.mp4")
+
+    assert seen["auth"] is None
+
+
+def test_sync_passes_the_token_through(conn, store, manifests, fake_fetch, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "hf_private_dataset")
+    sync.sync_fetched(conn, manifests)
+    assert fake_fetch["token"] == "hf_private_dataset"
+
+
+def test_sync_works_without_a_token(conn, store, manifests, fake_fetch, monkeypatch):
+    """A public dataset must download anonymously."""
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    sync.sync_fetched(conn, manifests)
+    assert fake_fetch["token"] is None

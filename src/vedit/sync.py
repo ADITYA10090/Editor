@@ -34,6 +34,8 @@ def sync_fetched(
             on_event(message)
 
     results: List[SyncResult] = []
+    # None for a public dataset; a private one needs auth on every download.
+    token = hfcache.hf_token(root)
 
     for entry in hfcache.read_manifests(root):
         video_id = entry["video_id"]
@@ -51,7 +53,7 @@ def sync_fetched(
         with tempfile.TemporaryDirectory(prefix="vedit-sync-") as tmp:
             staged = Path(tmp) / video_id
             try:
-                hfcache.download(hf_url, staged)
+                hfcache.download(hf_url, staged, token=token)
                 result = ingest_file(conn, staged, video_id, source=hf_url)
             except (OSError, IngestError, ValueError) as exc:
                 emit(f"{video_id}: FAILED — {exc}")

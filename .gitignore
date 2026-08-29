@@ -19,3 +19,6 @@ venv/
 build/
 dist/
 .pytest_cache/
+
+# Local secrets — never commit.
+.env

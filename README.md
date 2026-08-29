@@ -87,6 +87,24 @@ parallel (`fail-fast: false`, so one dead URL doesn't cost the rest), and
 `collect` commits every manifest in a single push. Manifests are one file per
 video rather than a shared jsonl specifically so parallel jobs never contend.
 
+### Credentials
+
+The token lives in two different places, and they are not interchangeable:
+
+| Where | Mechanism | Why |
+|---|---|---|
+| GitHub Actions | `HF_TOKEN` repository secret | `gh secret set HF_TOKEN`. A file in the repo would be committed. |
+| Local / Codespace | `HF_TOKEN` env var, or a gitignored `.env` | Only needed for a **private** dataset. |
+
+A public dataset downloads anonymously and needs no local credential at all.
+Copy `.env.example` to `.env` if you want one; `.env` is gitignored, and the
+environment variable takes precedence so CI never picks up a stray local file.
+In a Codespace, a Codespaces secret is better than a file — it is injected as an
+env var and never touches the disk.
+
+Your HF **username is not a secret** — it is part of the dataset id in
+`hfcache.py` and appears in every download URL. Only the token needs protecting.
+
 `vedit sync-fetched` ingests anything in `manifests/` that the local manifest
 table lacks. It re-sniffs each file's container locally rather than trusting the
 json, and one failed download does not abandon the others.
