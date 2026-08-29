@@ -3,6 +3,12 @@ store/
 # Scratch dir the fetch workflow downloads into.
 _fetch/
 
+# Belt and braces: no media anywhere in the tree, wherever it gets dropped.
+*.webm
+*.mp4
+*.mkv
+*.mov
+
 __pycache__/
 *.py[cod]
 *.db
